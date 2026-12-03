@@ -1,0 +1,367 @@
+import warnings
+import copy
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from datasets import load_dataset
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+from scipy.stats import pearsonr
+
+warnings.filterwarnings("ignore")
+
+EPOCHS = 60
+BATCH_SIZE = 32
+LEARNING_RATE = 0.001
+PHENOTYPE_INDEX = 0
+MAX_SNPS = 2048
+PATIENCE = 10
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+print("Device:", DEVICE)
+
+print("Loading OryzaSNPs from Hugging Face...")
+
+dataset = load_dataset("OryzaOrg/OryzaSNPs")
+
+train_data = dataset["train"]
+test_data = dataset["test"]
+
+print("Training samples:", len(train_data))
+print("Testing samples:", len(test_data))
+
+print("Available columns:", train_data.column_names)
+
+def extract_data(data):
+    genotypes = np.stack(data["genotype"]).astype(np.float32)
+    phenotypes = np.stack(data["phenotypes"]).astype(np.float32)
+    return genotypes, phenotypes
+
+X_train_full, Y_train_full = extract_data(train_data)
+X_test_full, Y_test_full = extract_data(test_data)
+
+print("Genotype shape:", X_train_full.shape)
+print("Phenotype shape:", Y_train_full.shape)
+
+if PHENOTYPE_INDEX >= Y_train_full.shape[1]:
+    raise ValueError("Invalid phenotype index.")
+
+y_train_full = Y_train_full[:, PHENOTYPE_INDEX]
+y_test_full = Y_test_full[:, PHENOTYPE_INDEX]
+
+train_mask = np.isfinite(y_train_full)
+test_mask = np.isfinite(y_test_full)
+
+X_train_full = X_train_full[train_mask]
+y_train_full = y_train_full[train_mask]
+
+X_test_full = X_test_full[test_mask]
+y_test_full = y_test_full[test_mask]
+
+X_train, X_val, y_train, y_val = train_test_split(
+    X_train_full,
+    y_train_full,
+    test_size=0.2,
+    random_state=42
+)
+
+X_train = X_train.copy()
+X_val = X_val.copy()
+X_test = X_test_full.copy()
+
+X_train[X_train == -1] = np.nan
+X_val[X_val == -1] = np.nan
+X_test[X_test == -1] = np.nan
+
+snp_means = np.nanmean(X_train, axis=0)
+snp_means = np.nan_to_num(snp_means, nan=0.0)
+
+snp_variance = np.nanvar(X_train, axis=0)
+snp_variance = np.nan_to_num(snp_variance, nan=0.0)
+
+selected_snps = np.argsort(snp_variance)[-MAX_SNPS:]
+
+X_train = X_train[:, selected_snps]
+X_val = X_val[:, selected_snps]
+X_test = X_test[:, selected_snps]
+
+selected_means = snp_means[selected_snps]
+
+X_train = np.where(np.isnan(X_train), selected_means, X_train)
+X_val = np.where(np.isnan(X_val), selected_means, X_val)
+X_test = np.where(np.isnan(X_test), selected_means, X_test)
+
+scaler = StandardScaler()
+
+X_train = scaler.fit_transform(X_train)
+X_val = scaler.transform(X_val)
+X_test = scaler.transform(X_test)
+
+y_mean = y_train.mean()
+y_std = y_train.std()
+
+if y_std == 0:
+    raise ValueError("Selected phenotype has no variation.")
+
+y_train = (y_train - y_mean) / y_std
+y_val = (y_val - y_mean) / y_std
+
+X_train = torch.tensor(X_train, dtype=torch.float32)
+X_val = torch.tensor(X_val, dtype=torch.float32)
+X_test = torch.tensor(X_test, dtype=torch.float32)
+
+y_train = torch.tensor(y_train, dtype=torch.float32).unsqueeze(1)
+y_val = torch.tensor(y_val, dtype=torch.float32).unsqueeze(1)
+
+train_dataset = TensorDataset(X_train, y_train)
+val_dataset = TensorDataset(X_val, y_val)
+
+train_loader = DataLoader(
+    train_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=True
+)
+
+val_loader = DataLoader(
+    val_dataset,
+    batch_size=BATCH_SIZE
+)
+
+class GenotypeNet(nn.Module):
+
+    def __init__(self, input_size):
+
+        super().__init__()
+
+        self.network = nn.Sequential(
+            nn.Linear(input_size, 512),
+            nn.ReLU(),
+            nn.BatchNorm1d(512),
+            nn.Dropout(0.3),
+
+            nn.Linear(512, 256),
+            nn.ReLU(),
+            nn.BatchNorm1d(256),
+            nn.Dropout(0.25),
+
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+
+            nn.Linear(128, 64),
+            nn.ReLU(),
+
+            nn.Linear(64, 1)
+        )
+
+    def forward(self, x):
+        return self.network(x)
+
+
+model = GenotypeNet(MAX_SNPS).to(DEVICE)
+
+criterion = nn.MSELoss()
+
+optimizer = torch.optim.Adam(
+    model.parameters(),
+    lr=LEARNING_RATE,
+    weight_decay=0.0001
+)
+
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+    optimizer,
+    mode="min",
+    factor=0.5,
+    patience=4
+)
+
+train_losses = []
+val_losses = []
+
+best_val_loss = float("inf")
+best_model = copy.deepcopy(model.state_dict())
+patience_counter = 0
+
+print("\nStarting training...\n")
+
+for epoch in range(EPOCHS):
+
+    model.train()
+    running_loss = 0
+
+    for inputs, targets in train_loader:
+
+        inputs = inputs.to(DEVICE)
+        targets = targets.to(DEVICE)
+
+        optimizer.zero_grad()
+
+        outputs = model(inputs)
+
+        loss = criterion(outputs, targets)
+
+        loss.backward()
+
+        optimizer.step()
+
+        running_loss += loss.item()
+
+    train_loss = running_loss / len(train_loader)
+
+    model.eval()
+    validation_loss = 0
+
+    with torch.no_grad():
+
+        for inputs, targets in val_loader:
+
+            inputs = inputs.to(DEVICE)
+            targets = targets.to(DEVICE)
+
+            outputs = model(inputs)
+
+            loss = criterion(outputs, targets)
+
+            validation_loss += loss.item()
+
+    validation_loss /= len(val_loader)
+
+    train_losses.append(train_loss)
+    val_losses.append(validation_loss)
+
+    scheduler.step(validation_loss)
+
+    if validation_loss < best_val_loss:
+
+        best_val_loss = validation_loss
+        best_model = copy.deepcopy(model.state_dict())
+        patience_counter = 0
+
+    else:
+
+        patience_counter += 1
+
+    if (epoch + 1) % 5 == 0:
+
+        print(
+            f"Epoch {epoch+1}/{EPOCHS} | "
+            f"Training Loss: {train_loss:.5f} | "
+            f"Validation Loss: {validation_loss:.5f}"
+        )
+
+    if patience_counter >= PATIENCE:
+        print("Early stopping.")
+        break
+
+model.load_state_dict(best_model)
+model.eval()
+
+with torch.no_grad():
+
+    predictions = model(
+        X_test.to(DEVICE)
+    ).cpu().numpy().flatten()
+
+predictions = predictions * y_std + y_mean
+
+mae = mean_absolute_error(y_test_full, predictions)
+rmse = np.sqrt(mean_squared_error(y_test_full, predictions))
+
+correlation, p_value = pearsonr(
+    y_test_full,
+    predictions
+)
+
+
+print(f"Phenotype index: {PHENOTYPE_INDEX}")
+print(f"MAE: {mae:.5f}")
+print(f"RMSE: {rmse:.5f}")
+print(f"Pearson correlation: {correlation:.5f}")
+print(f"P-value: {p_value:.6g}")
+
+plt.figure(figsize=(10, 5))
+
+plt.plot(train_losses, label="Training Loss")
+plt.plot(val_losses, label="Validation Loss")
+
+plt.title("Genotype Neural Network Training")
+plt.xlabel("Epoch")
+plt.ylabel("MSE Loss")
+
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.savefig("training_loss.png")
+plt.show()
+
+plt.figure(figsize=(8, 8))
+
+plt.scatter(
+    y_test_full,
+    predictions,
+    alpha=0.6
+)
+
+minimum = min(y_test_full.min(), predictions.min())
+maximum = max(y_test_full.max(), predictions.max())
+
+plt.plot(
+    [minimum, maximum],
+    [minimum, maximum],
+    linestyle="--"
+)
+
+plt.title("Actual vs Predicted Phenotype")
+plt.xlabel("Actual Phenotype")
+plt.ylabel("Predicted Phenotype")
+
+plt.grid(True)
+plt.tight_layout()
+plt.savefig("phenotype_predictions.png")
+plt.show()
+
+residuals = y_test_full - predictions
+
+plt.figure(figsize=(10, 5))
+
+sns.histplot(residuals, kde=True)
+
+plt.title("Phenotype Prediction Residuals")
+plt.xlabel("Prediction Error")
+
+plt.tight_layout()
+plt.savefig("residuals.png")
+plt.show()
+
+results = pd.DataFrame({
+    "Actual": y_test_full,
+    "Predicted": predictions,
+    "Error": residuals
+})
+
+results.to_csv("phenotype_predictions.csv", index=False)
+
+torch.save(
+    {
+        "model_state": model.state_dict(),
+        "input_size": MAX_SNPS,
+        "selected_snps": selected_snps,
+        "snp_means": selected_means,
+        "scaler_mean": scaler.mean_,
+        "scaler_scale": scaler.scale_,
+        "y_mean": y_mean,
+        "y_std": y_std,
+        "phenotype_index": PHENOTYPE_INDEX
+    },
+    "genotype_phenotype_model.pth"
+)
+#finish
